@@ -1,0 +1,55 @@
+name: Sky Governance + Staking Alerts
+
+on:
+  schedule:
+    - cron: '0 * * * *'
+  workflow_dispatch:
+
+jobs:
+  check-updates:
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      
+      - name: Download previous state
+        uses: actions/download-artifact@v4
+        with:
+          name: bot-state
+          path: .
+        continue-on-error: true
+      
+      - name: Create state files if missing
+        run: |
+          if [ ! -f sky_governance_seen.json ]; then
+            echo '{"seen_ids": []}' > sky_governance_seen.json
+          fi
+          if [ ! -f sky_staking_state.json ]; then
+            echo '{}' > sky_staking_state.json
+          fi
+      
+      - name: Check for updates
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          python .github/scripts/check_proposals.py
+      
+      - name: Save state
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bot-state
+          path: |
+            sky_governance_seen.json
+            sky_staking_state.json
+          retention-days: 30
+          if-no-files-found: ignore
