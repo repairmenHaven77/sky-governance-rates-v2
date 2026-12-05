@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """
 Sky Governance + Staking Alert Script
-Monitors governance proposals AND sends hourly staking rate summaries.
+Monitors governance proposals AND sends hourly staking summaries.
+Uses JSON + HTML fallback for maximum reliability.
 """
 
 import os
 import json
 import re
+import hashlib
 from datetime import datetime, timezone
 from typing import List, Optional, Set, Dict, Tuple
 from pathlib import Path
@@ -69,6 +71,9 @@ class Proposal:
             message += f"\n\n⏳ Ends: {self.end_date}"
         
         return message
+
+    def __repr__(self):
+        return f"Proposal(id={self.id}, title={self.title[:40]}...)"
 
 
 class StakingRate:
@@ -198,20 +203,27 @@ def fetch_page(url: str) -> str:
 
 
 def load_seen() -> Set[str]:
-    """Load previously seen proposal IDs."""
+    """Load previously seen proposal IDs and sanitize bad entries."""
+    seen = set()
     if DATA_FILE.exists():
         try:
             data = json.loads(DATA_FILE.read_text())
-            return set(data.get("seen_ids", []))
+            raw = data.get("seen_ids", [])
+            for item in raw:
+                # Remove broken IDs like "exec-" that match everything
+                if item and item != "exec-" and item != "exec-":
+                    seen.add(item)
+                else:
+                    print(f"  Removed broken ID from state: '{item}'")
         except Exception as e:
             print(f"Error loading state: {e}")
-    return set()
+    return seen
 
 
 def save_seen(seen_ids: Set[str]):
     """Save seen proposal IDs."""
     DATA_FILE.write_text(json.dumps({
-        "seen_ids": list(seen_ids),
+        "seen_ids": sorted(list(seen_ids)),
         "last_updated": datetime.now(timezone.utc).isoformat()
     }, indent=2))
 
@@ -234,6 +246,17 @@ def save_staking_state(state: Dict):
     }, indent=2))
 
 
+def generate_exec_id(title: str, address: str = "", spell_address: str = "") -> str:
+    """Generate a unique, stable ID for an executive."""
+    if address:
+        return f"exec-{address}"
+    if spell_address:
+        return f"exec-{spell_address}"
+    # Hash the title so each unique exec gets its own ID
+    h = hashlib.sha256(title.encode()).hexdigest()[:16]
+    return f"exec-hash-{h}"
+
+
 def get_build_id() -> Optional[str]:
     """Extract current Next.js build ID from the main page."""
     html = fetch_page(f"{BASE_URL}/polling")
@@ -248,7 +271,7 @@ def get_build_id() -> Optional[str]:
     if match:
         return match.group(1)
     
-    return "7op1Yvch9skVrol9lkP0B"
+    return None
 
 
 def extract_title_from_url(url: str) -> str:
@@ -324,36 +347,50 @@ def parse_polls_from_api(data: Dict) -> List[Proposal]:
 
 
 def parse_executives_from_api(data: Dict) -> List[Proposal]:
-    """Parse executives from Next.js API response."""
+    """
+    Parse executives from Next.js API response.
+    Returns list of Proposal objects.
+    """
     proposals = []
     
     page_props = data.get("pageProps", {})
     
+    # Try multiple possible field names
     executives = page_props.get("executives", [])
     if not executives and "executive" in page_props:
         executives = [page_props["executive"]]
     if not executives and "latestExecutive" in page_props:
         executives = [page_props["latestExecutive"]]
+    if not executives and "executiveProposals" in page_props:
+        executives = page_props["executiveProposals"]
+    
+    print(f"  Found {len(executives)} executive(s) in JSON")
     
     for exec_data in executives:
+        if not isinstance(exec_data, dict):
+            continue
+            
         title = exec_data.get("title", "")
         if not title:
-            title = exec_data.get("spellAddress", "Unknown Executive")
+            title = exec_data.get("spellAddress", exec_data.get("address", "Unknown Executive"))
         
         address = exec_data.get("address", "")
         spell_address = exec_data.get("spellAddress", "")
+        slug = exec_data.get("slug", exec_data.get("id", ""))
         
         if address:
             url = f"{BASE_URL}/executive/{address}"
         elif spell_address:
             url = f"{BASE_URL}/executive/{spell_address}"
+        elif slug:
+            url = f"{BASE_URL}/executive/{slug}"
         else:
             url = f"{BASE_URL}/executive"
         
-        prop_id = f"exec-{address}" if address else f"exec-{spell_address}"
+        prop_id = generate_exec_id(title, address, spell_address)
         
         date = exec_data.get("date", "")
-        supporting = exec_data.get("supporting", "")
+        supporting = exec_data.get("supporting", exec_data.get("skySupporting", ""))
         
         description = "Executive spell proposal"
         if supporting:
@@ -371,14 +408,131 @@ def parse_executives_from_api(data: Dict) -> List[Proposal]:
     return proposals
 
 
+def parse_executives_from_html(html: str) -> List[Proposal]:
+    """
+    Fallback: Parse executives directly from /executive HTML page.
+    This is more reliable when Next.js JSON is stale.
+    """
+    proposals = []
+    
+    if not html:
+        return proposals
+    
+    # Find the first/main executive on the page
+    # Pattern: ### Title... followed by description and eventually SKY Supporting
+    
+    # Try to find the first executive block
+    # Look for h3 or ### pattern with " - Month Day, Year" or " - 202"
+    blocks = re.split(r'(?:\n|<hr/?>)\s*(?=(?:### |<h[23][^>]*>))', html)
+    
+    for block in blocks[:3]:  # Only check first few blocks to avoid old ones
+        if not block:
+            continue
+            
+        # Extract title
+        title_match = re.search(r'###\s+([^\n<]+(?:Spell|Vote|Parameter|Updates|Transfer|Upgrade|Penalty|Incentive|Funding|Whitelisting|Activation|Resolution|Agreement|Proxy)[^\n<]*)', block)
+        if not title_match:
+            # Try HTML h3 tag
+            title_match = re.search(r'<h[23][^>]*>([^<]+(?:Spell|Vote|Updates|Transfer)[^<]*)</h[23]>', block)
+        
+        if not title_match:
+            continue
+            
+        title = re.sub(r'<[^>]+>', '', title_match.group(1)).strip()
+        if not title or "View executive details" in title or "View Details" in title:
+            continue
+        
+        # Extract URL path
+        path_match = re.search(r'href="(/executive/[^"]+)"', block)
+        path = path_match.group(1) if path_match else "/executive"
+        url = f"{BASE_URL}{path}"
+        
+        # Extract supporting amount
+        supporting_match = re.search(r'([\d,]+)\s*SKY\s*Supporting', block)
+        supporting = supporting_match.group(1) if supporting_match else ""
+        
+        # Extract description (text before Supporting or View Details)
+        desc_match = re.search(r'(?:###[^\n]+|</h[23]>)\s*(?:<p>)?([^<\n]{10,500}?)(?=\[|<a|View|SKY)', block, re.DOTALL)
+        description = desc_match.group(1).strip() if desc_match else "Executive spell proposal"
+        description = re.sub(r'<[^>]+>', '', description)
+        
+        prop_id = generate_exec_id(title, "", path)  # use path as pseudo-address
+        
+        proposals.append(Proposal(
+            id=prop_id,
+            title=title,
+            url=url,
+            type_="executive",
+            description=description + (f" | {supporting} SKY supporting" if supporting else ""),
+            start_date=datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        ))
+    
+    print(f"  HTML fallback found {len(proposals)} executive(s)")
+    return proposals
+
+
+def check_executives() -> List[Proposal]:
+    """Check for new executives using JSON + HTML fallback."""
+    seen_ids = load_seen()
+    new_proposals = []
+    
+    print("\nFetching build ID...")
+    build_id = get_build_id()
+    if not build_id:
+        print("WARNING: Could not get build ID, using fallback...")
+        build_id = "7op1Yvch9skVrol9lkP0B"
+    
+    print(f"Build ID: {build_id}")
+    
+    # Source 1: Check index.json for latestExecutive
+    print("\n[Source 1] Checking index.json for latestExecutive...")
+    index_data = fetch_json(f"{BASE_URL}/_next/data/{build_id}/index.json")
+    if index_data:
+        execs = parse_executives_from_api(index_data)
+        for prop in execs:
+            if prop.id not in seen_ids:
+                print(f"  ✓ NEW (from index): {prop.title}")
+                seen_ids.add(prop.id)
+                new_proposals.append(prop)
+            else:
+                print(f"  - already seen: {prop.title}")
+    
+    # Source 2: Check dedicated executive.json
+    if not new_proposals:
+        print("\n[Source 2] Checking executive.json...")
+        exec_data = fetch_json(f"{BASE_URL}/_next/data/{build_id}/executive.json")
+        if exec_data:
+            execs = parse_executives_from_api(exec_data)
+            for prop in execs:
+                if prop.id not in seen_ids:
+                    print(f"  ✓ NEW (from exec JSON): {prop.title}")
+                    seen_ids.add(prop.id)
+                    new_proposals.append(prop)
+                else:
+                    print(f"  - already seen: {prop.title}")
+    
+    # Source 3: HTML fallback — always parse /executive page directly
+    print("\n[Source 3] Checking /executive HTML fallback...")
+    exec_html = fetch_page(f"{BASE_URL}/executive")
+    if exec_html:
+        execs = parse_executives_from_html(exec_html)
+        for prop in execs:
+            if prop.id not in seen_ids:
+                print(f"  ✓ NEW (from HTML): {prop.title}")
+                seen_ids.add(prop.id)
+                new_proposals.append(prop)
+            else:
+                print(f"  - already seen: {prop.title}")
+    
+    if new_proposals:
+        save_seen(seen_ids)
+    
+    return new_proposals
+
+
 def check_staking_rates() -> Tuple[List[StakingRate], str, Dict]:
     """
     Check for staking rate changes AND build hourly summary.
-    
-    Returns:
-        - List of StakingRate with significant changes
-        - String summary of all current rates
-        - Updated state dict
     """
     new_rates = []
     previous_state = load_staking_state()
@@ -406,18 +560,17 @@ def check_staking_rates() -> Tuple[List[StakingRate], str, Dict]:
         if apy_change_pct is not None:
             apy_change_pct = float(apy_change_pct)
         
-        # Convert to percentage (API returns as decimal)
         current_apy_pct = current_apy
         apy_change_pct_abs = apy_change
         
-        # Build summary line for this token
+        # Summary line
         asset_emojis = {"USDS": "💵", "SKY": "🪙", "SPK": "✨"}
         emoji = asset_emojis.get(reward_token, "💰")
         
         summary_lines.append(f"{emoji} <b>{reward_token}</b>: {current_apy_pct:.2f}% APY")
         summary_lines.append(f"   📊 {total_staked:,.0f} lsSKY | 👥 {depositors:,}")
         
-        # Check if this is a significant change
+        # Check for significant change
         previous = previous_state.get(reward_token, {})
         previous_apy = previous.get("apy")
         
@@ -457,8 +610,8 @@ def check_staking_rates() -> Tuple[List[StakingRate], str, Dict]:
     return new_rates, summary, previous_state
 
 
-def check_proposals() -> List[Proposal]:
-    """Check for new governance proposals."""
+def check_polls() -> List[Proposal]:
+    """Check for new governance polls."""
     seen_ids = load_seen()
     new_proposals = []
     
@@ -470,31 +623,19 @@ def check_proposals() -> List[Proposal]:
     
     print(f"Build ID: {build_id}")
     
-    # Check polls
     print("\nChecking polls via API...")
     poll_data = fetch_json(f"{BASE_URL}/_next/data/{build_id}/polling.json")
     if poll_data:
         polls = parse_polls_from_api(poll_data)
         for prop in polls:
             if prop.id not in seen_ids:
+                print(f"  ✓ NEW POLL: {prop.title} (ID: {prop.poll_id})")
                 seen_ids.add(prop.id)
                 new_proposals.append(prop)
-                print(f"  ✓ NEW POLL: {prop.title} (ID: {prop.poll_id})")
+            else:
+                print(f"  - already seen poll: {prop.title}")
     else:
         print("  ✗ Failed to fetch polls API")
-    
-    # Check executives
-    print("\nChecking executives via API...")
-    exec_data = fetch_json(f"{BASE_URL}/_next/data/{build_id}/executive.json")
-    if exec_data:
-        executives = parse_executives_from_api(exec_data)
-        for prop in executives:
-            if prop.id not in seen_ids:
-                seen_ids.add(prop.id)
-                new_proposals.append(prop)
-                print(f"  ✓ NEW EXECUTIVE: {prop.title}")
-    else:
-        print("  ✗ Failed to fetch executive API")
     
     if new_proposals:
         save_seen(seen_ids)
@@ -509,14 +650,28 @@ def main():
     print(f"Time: {datetime.now(timezone.utc).isoformat()}")
     print("=" * 50)
     
-    # Check governance
-    print("\n" + "-" * 30)
-    print("GOVERNANCE CHECK")
-    print("-" * 30)
-    new_proposals = check_proposals()
+    all_notifications = []
     
-    for prop in new_proposals:
-        print(f"\nSending governance alert: {prop.title}")
+    # Check polls
+    print("\n" + "-" * 30)
+    print("POLLS CHECK")
+    print("-" * 30)
+    new_polls = check_polls()
+    all_notifications.extend(new_polls)
+    
+    # Check executives
+    print("\n" + "-" * 30)
+    print("EXECUTIVES CHECK")
+    print("-" * 30)
+    new_execs = check_executives()
+    all_notifications.extend(new_execs)
+    
+    # Send governance alerts immediately
+    for prop in all_notifications:
+        if prop.type == "poll":
+            print(f"\nSending POLL alert: {prop.title}")
+        else:
+            print(f"\nSending EXECUTIVE alert: {prop.title}")
         send_telegram_message(prop.to_telegram_message())
         time.sleep(1)
     
@@ -541,7 +696,10 @@ def main():
             send_telegram_message(rate.to_telegram_message())
             time.sleep(1)
     
-    if not new_proposals and not new_rates:
+    total_gov = len(all_notifications)
+    total_rate = len(new_rates)
+    
+    if total_gov == 0 and total_rate == 0:
         print("\nNo new proposals or rate changes. Hourly summary sent.")
     
     print("\nDone!")
